@@ -1,0 +1,1149 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Costo y Precio CR</title>
+    <!-- Carga de Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Configuración de Fuentes y Diseño Básico -->
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@100..900&display=swap');
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: #f7f9fb; /* Fondo gris claro */
+        }
+        .tab-button {
+            transition: all 0.2s;
+        }
+        .active-tab {
+            border-bottom: 3px solid #06B6D4; /* Cyan 600 */
+            color: #06B6D4;
+            font-weight: 600;
+        }
+        .card {
+            box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1), 0 2px 4px -2px rgba(0, 0, 0, 0.06);
+        }
+        /* Estilos de Indicadores */
+        .indicator-green { background-color: #10B981; color: white; }
+        .indicator-yellow { background-color: #FBBF24; color: black; }
+        .indicator-red { background-color: #EF4444; color: white; }
+        .indicator-blue { background-color: #3B82F6; color: white; }
+        .indicator-pill {
+            display: inline-block;
+            padding: 4px 12px;
+            border-radius: 9999px;
+            font-size: 0.875rem;
+            font-weight: 600;
+        }
+        .cost-group {
+            border: 1px solid #e5e7eb;
+            padding: 1.5rem;
+            border-radius: 0.5rem;
+            background-color: #f9fafb;
+        }
+    </style>
+    <!-- Importaciones de Firebase -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, getDoc, setDoc, onSnapshot, collection, query, orderBy, where, addDoc, updateDoc, deleteDoc, setLogLevel } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // Variables globales (Acceso al ámbito global)
+        window.app = null;
+        window.db = null;
+        window.auth = null;
+        window.userId = null;
+        window.dishesCollectionRef = null;
+        window.appData = {
+            fixedCosts: 0, // Total calculado de todos los costos fijos detallados
+            totalUnitsSold: 1000, // Total de unidades vendidas al mes (General)
+            totalMenuItems: 10, // Total de platos en el menú
+            detailedCosts: {},
+            dishes: [],
+            currentDishId: null,
+            activeTab: 'calculator'
+        };
+
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : null;
+        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+        setLogLevel('Debug');
+
+        // Estructura de costos detallados (claves en minúsculas y sin acentos para JS/Firebase)
+        const DEFAULT_COSTS_STRUCTURE = {
+            // Gastos Operativos Fijos Mensuales
+            alquiler: 0, agua: 0, luz: 0, internet: 0, telefono: 0, gasLp: 0, fumigacion: 0,
+            mantenimiento: 0, utensilios: 0, loyverse: 0, pautasPublicitarias: 0, capacitaciones: 0,
+            transporteViaticos: 0, mensajeria: 0,
+            // Gastos Financieros Mensuales
+            prestamoBcr: 0, prestamoBac: 0, bacGeneral: 0, polizaBac: 0, comisionDatafono: 0, comisionesBancarias: 0,
+            // Gastos de Personal Mensuales
+            salariosBase: 0, colaboradoresExtras: 0, extrasImprevistos: 0,
+            // Impuestos y Permisos Anuales/Mensuales
+            insumosIndirectos: 0, impuestosHacienda: 0, impuestosMunicipales: 0, permisoSalud: 0, certificacionGas: 0,
+        };
+
+        async function initFirebase() {
+            if (!firebaseConfig) {
+                console.error("Firebase config no disponible.");
+                document.getElementById('app').innerHTML = '<div class="text-center p-8 text-red-600 font-bold">Error: Configuración de Firebase no disponible. No se podrán guardar los datos.</div>';
+                return;
+            }
+
+            try {
+                window.app = initializeApp(firebaseConfig);
+                window.db = getFirestore(window.app);
+                window.auth = getAuth(window.app);
+
+                // Autenticación
+                if (initialAuthToken) {
+                    await signInWithCustomToken(window.auth, initialAuthToken);
+                } else {
+                    await signInAnonymously(window.auth);
+                }
+
+                onAuthStateChanged(window.auth, (user) => {
+                    if (user) {
+                        window.userId = user.uid;
+                        console.log("Usuario autenticado. UID:", window.userId);
+
+                        // Ruta para datos privados
+                        window.dishesCollectionRef = collection(window.db, `artifacts/${appId}/users/${window.userId}/dishes`);
+
+                        // Inicializar listeners y configuraciones
+                        loadConfig();
+                        setupDishesListener();
+                    } else {
+                        console.log("Usuario no autenticado.");
+                    }
+                });
+
+            } catch (error) {
+                console.error("Error al inicializar Firebase o autenticar:", error);
+            }
+        }
+
+        // --- Configuración de Datos Fijos (Gastos Detallados) ---
+        function calculateTotalFixedCosts(detailedCosts) {
+            const salaries = detailedCosts.salariosBase || 0;
+            
+            // Cálculos automáticos basados en salarios
+            const aguinaldo = salaries * 0.0433; // 4.33% de salarios
+            const ccss = salaries * 0.2667; // 26.67% de salarios
+            const ins = salaries * 0.0206; // 2.06% de salarios
+
+            let total = 0;
+            for (const key in detailedCosts) {
+                total += detailedCosts[key];
+            }
+            
+            total += aguinaldo + ccss + ins;
+
+            // Retorna el total y los cálculos automáticos para la UI
+            return {
+                totalFixedCosts: total,
+                aguinaldoCalculated: aguinaldo,
+                ccssCalculated: ccss,
+                insCalculated: ins
+            };
+        }
+
+        function renderCostDetails(costs) {
+            // Renderizar los valores de los inputs
+            for (const key in DEFAULT_COSTS_STRUCTURE) {
+                const inputEl = document.getElementById(`cost-${key}`);
+                if (inputEl) {
+                    inputEl.value = costs[key] || 0;
+                }
+            }
+            
+            const { totalFixedCosts, aguinaldoCalculated, ccssCalculated, insCalculated } = calculateTotalFixedCosts(costs);
+            
+            // Renderizar los campos calculados
+            document.getElementById('cost-aguinaldoCalculated').innerText = formatCRC(aguinaldoCalculated);
+            document.getElementById('cost-ccssCalculated').innerText = formatCRC(ccssCalculated);
+            document.getElementById('cost-insCalculated').innerText = formatCRC(insCalculated);
+            
+            // Renderizar el total
+            document.getElementById('total-fixed-costs-display').innerText = formatCRC(totalFixedCosts);
+            
+            window.appData.fixedCosts = totalFixedCosts;
+        }
+
+        function loadConfig() {
+            // Cargar configuración inicial (Gastos Fijos/Ventas Estimadas)
+            const configDocRef = doc(window.db, `artifacts/${appId}/users/${window.userId}/config/main`);
+            onSnapshot(configDocRef, (docSnap) => {
+                const data = docSnap.exists() ? docSnap.data() : {};
+                
+                // Configuración para CIP y Popularidad
+                window.appData.totalUnitsSold = data.totalUnitsSold || 1000;
+                window.appData.totalMenuItems = data.totalMenuItems || 10;
+                document.getElementById('total-units-sold-input').value = window.appData.totalUnitsSold;
+                document.getElementById('total-menu-items-input').value = window.appData.totalMenuItems;
+                
+                // Unir estructura por defecto con datos guardados
+                window.appData.detailedCosts = { 
+                    ...DEFAULT_COSTS_STRUCTURE, 
+                    ...(data.detailedCosts || {}) 
+                };
+                
+                renderCostDetails(window.appData.detailedCosts);
+                console.log("Configuración cargada. Total Fixed Costs:", window.appData.fixedCosts);
+                
+                // Forzar un nuevo cálculo en la calculadora si estamos ahí
+                if (window.appData.activeTab === 'calculator') {
+                    window.calculatePrice();
+                }
+            });
+        }
+
+        window.saveConfig = async function() {
+            if (!window.db || !window.userId) return;
+            
+            const newDetailedCosts = {};
+            // 1. Leer todos los inputs de costos
+            for (const key in DEFAULT_COSTS_STRUCTURE) {
+                const inputEl = document.getElementById(`cost-${key}`);
+                newDetailedCosts[key] = parseFloat(inputEl.value) || 0;
+            }
+            
+            const totalUnitsSold = parseFloat(document.getElementById('total-units-sold-input').value) || 1000;
+            const totalMenuItems = parseInt(document.getElementById('total-menu-items-input').value) || 10;
+            
+            // 2. Calcular el total
+            const { totalFixedCosts } = calculateTotalFixedCosts(newDetailedCosts);
+
+            window.appData.totalUnitsSold = totalUnitsSold;
+            window.appData.totalMenuItems = totalMenuItems;
+            window.appData.detailedCosts = newDetailedCosts;
+            window.appData.fixedCosts = totalFixedCosts;
+
+            const configDocRef = doc(window.db, `artifacts/${appId}/users/${window.userId}/config/main`);
+
+            try {
+                await setDoc(configDocRef, {
+                    totalUnitsSold: totalUnitsSold,
+                    totalMenuItems: totalMenuItems,
+                    detailedCosts: newDetailedCosts,
+                    fixedCostsTotal: totalFixedCosts 
+                });
+                showMessage('Configuración de costos guardada y total actualizado.', 'success');
+                renderCostDetails(newDetailedCosts); // Actualizar la UI inmediatamente
+            } catch (error) {
+                console.error("Error guardando configuración:", error);
+                showMessage('Error al guardar la configuración.', 'error');
+            }
+        }
+
+        // --- Listener y Renderizado de Platos Guardados (Sin Cambios Mayores) ---
+        function setupDishesListener() {
+            if (!window.dishesCollectionRef) return;
+
+            const q = query(window.dishesCollectionRef);
+
+            onSnapshot(q, (snapshot) => {
+                window.appData.dishes = [];
+                snapshot.forEach(doc => {
+                    const dishData = doc.data();
+                    // Recalcular el plato con la lógica actual al cargar
+                    const recalculated = calculatePriceLogic({
+                        ...dishData, 
+                        fixedCosts: window.appData.fixedCosts, 
+                        totalUnitsSold: window.appData.totalUnitsSold,
+                        totalMenuItems: window.appData.totalMenuItems
+                    });
+                    
+                    window.appData.dishes.push({ id: doc.id, ...dishData, ...recalculated });
+                });
+                renderSavedMenu();
+                console.log("Menú actualizado:", window.appData.dishes.length, "platos.");
+            }, (error) => {
+                console.error("Error en el listener de platos:", error);
+            });
+        }
+
+        // --- Funciones de Utilidad ---
+        function formatCRC(amount) {
+            return new Intl.NumberFormat('es-CR', {
+                style: 'currency',
+                currency: 'CRC',
+                minimumFractionDigits: 2
+            }).format(amount);
+        }
+
+        window.calculatePrice = function() {
+            // Asegurarse de que fixedCosts, totalUnitsSold y totalMenuItems están actualizados
+            const fixedCosts = window.appData.fixedCosts;
+            const totalUnitsSold = window.appData.totalUnitsSold;
+            const totalMenuItems = window.appData.totalMenuItems;
+            
+            if (totalUnitsSold === 0) {
+                showMessage('El total de unidades vendidas al mes debe ser mayor a 0 para calcular el Costo Indirecto.', 'warning');
+                document.getElementById('result-ctp').innerText = formatCRC(0);
+                document.getElementById('result-cip').innerText = formatCRC(0);
+                document.getElementById('save-dish-btn').disabled = true;
+                return;
+            }
+
+            const nombre = document.getElementById('dish-name').value.trim();
+            const costoDirecto = parseFloat(document.getElementById('direct-cost-input').value) || 0;
+            const margenDeseado = parseFloat(document.getElementById('desired-margin-input').value) || 0;
+            const precioVentaActual = parseFloat(document.getElementById('current-price-input').value) || 0;
+            const dishUnitsSold = parseInt(document.getElementById('dish-units-sold-input').value) || 0; // NUEVO
+            
+            const aplicaIva = document.querySelector('input[name="iva-option"]:checked')?.value || '13';
+            const aplicaServicio = document.getElementById('service-fee-check').checked;
+            
+            if (!nombre) {
+                document.getElementById('save-dish-btn').disabled = true;
+            }
+
+            const dishData = {
+                nombre,
+                costoDirecto,
+                margenDeseado,
+                precioVentaActual,
+                aplicaIva,
+                aplicaServicio,
+                dishUnitsSold, // NUEVO
+                fixedCosts, 
+                totalUnitsSold, // NUEVO
+                totalMenuItems, // NUEVO
+            };
+
+            const results = calculatePriceLogic(dishData);
+            
+            // Mostrar resultados en la UI
+            document.getElementById('result-ctp').innerText = formatCRC(results.CTP);
+            document.getElementById('result-cip').innerText = formatCRC(results.CIP);
+            document.getElementById('result-psi').innerText = formatCRC(results.PSI);
+            document.getElementById('result-pts').innerText = formatCRC(results.PTS);
+            document.getElementById('result-pfs').innerText = formatCRC(results.PFS);
+            document.getElementById('result-mga').innerText = formatCRC(results.MGA);
+            document.getElementById('result-gr').innerText = `${results.GR.toFixed(2)}%`;
+            
+            // Resultados de Análisis Comparativo
+            document.getElementById('result-current-price').innerText = formatCRC(precioVentaActual);
+            document.getElementById('result-diff-abs').innerText = formatCRC(results.diferenciaAbsoluta);
+            document.getElementById('result-diff-pct').innerText = `${results.porcentajeDiferencia.toFixed(2)}%`;
+            
+            // Indicador de Acción
+            const indicatorEl = document.getElementById('result-action-indicator');
+            indicatorEl.className = `indicator-pill ${results.indicatorClass} transition-all duration-300`;
+            indicatorEl.innerText = results.accionRecomendada;
+            
+            // Clasificación Ingeniería de Menú
+            document.getElementById('result-menu-eng').innerText = results.clasificacionIngenieria;
+            document.getElementById('popularity-calculated').innerText = `Popularidad Calculada: ${results.popularidad}`;
+            document.getElementById('threshold-calculated').innerText = `Umbral Popularidad: ${results.popularityThreshold.toFixed(0)} unidades`;
+
+            
+            // Habilitar guardar solo si se ingresó un nombre
+            if (nombre) {
+                document.getElementById('save-dish-btn').disabled = false;
+                // Almacenar el resultado completo en una variable temporal para guardar
+                window.appData.currentDishResult = { 
+                    ...dishData, 
+                    // No guardar fixedCosts/totalUnitsSold/totalMenuItems en el plato, ya que deben tomarse de la configuración global al cargar.
+                    CTP: results.CTP,
+                    PSI: results.PSI,
+                    PTS: results.PTS,
+                    PFS: results.PFS,
+                    MGA: results.MGA,
+                    GR: results.GR,
+                    popularidad: results.popularidad, // Guardar popularidad clasificada
+                    clasificacionIngenieria: results.clasificacionIngenieria,
+                    accionRecomendada: results.accionRecomendada,
+                    indicatorClass: results.indicatorClass
+                };
+            }
+        }
+
+
+        function calculatePriceLogic(dish) {
+            const {
+                costoDirecto,
+                margenDeseado,
+                precioVentaActual,
+                aplicaIva,
+                aplicaServicio,
+                dishUnitsSold, // Ventas del plato específico
+                fixedCosts, 
+                totalUnitsSold, // Ventas totales del menú (Unidades)
+                totalMenuItems // Cantidad total de ítems en el menú
+            } = dish;
+            
+            const estimatedSales = totalUnitsSold; // Usar el total de unidades para CIP
+
+            // 1. Costo Indirecto por Porción (CIP)
+            const CIP = estimatedSales > 0 ? fixedCosts / estimatedSales : 0;
+
+            // 2. Costo Total por Porción/Unidad (CTP)
+            const CTP = costoDirecto + CIP;
+
+            // 3. Precio Sugerido Ideal (PSI)
+            const desiredMargin = margenDeseado / 100;
+            const PSI = desiredMargin < 1 ? CTP / (1 - desiredMargin) : CTP; 
+
+            // 4. Precio con Tarifa de Servicio (PTS)
+            const serviceRate = aplicaServicio ? 0.10 : 0;
+            const PTS = PSI * (1 + serviceRate);
+
+            // 5. Precio Final Sugerido (PFS)
+            const ivaRate = parseFloat(aplicaIva) / 100;
+            const PFS = PTS * (1 + ivaRate);
+
+            // 6. Margen de Ganancia Absoluto (MGA)
+            const MGA = PSI - CTP;
+
+            // 7. Porcentaje de Ganancia Real (%GR)
+            const GR = PSI > 0 ? (MGA / PSI) * 100 : 0;
+            
+            // --- INGENIERÍA DE MENÚ AUTOMÁTICA ---
+            
+            // Umbral de Popularidad: Ventas promedio por plato
+            const popularityThreshold = totalMenuItems > 0 ? totalUnitsSold / totalMenuItems : 0;
+            
+            // Popularidad del Plato
+            const isHighPopularity = dishUnitsSold > popularityThreshold;
+            const popularidad = isHighPopularity ? 'Alta' : 'Baja';
+
+            // Rentabilidad del Plato (Basada en el Margen Deseado)
+            const isHighProfit = GR >= margenDeseado; 
+            
+            let clasificacionIngenieria = 'N/A';
+            if (popularityThreshold === 0) {
+                clasificacionIngenieria = 'N/A (Faltan datos de Venta)';
+            } else if (isHighPopularity && isHighProfit) {
+                clasificacionIngenieria = 'Estrella'; // Alto margen, Alta popularidad
+            } else if (isHighPopularity && !isHighProfit) {
+                clasificacionIngenieria = 'Caballo de Batalla'; // Bajo margen, Alta popularidad
+            } else if (!isHighPopularity && isHighProfit) {
+                clasificacionIngenieria = 'Acertijo'; // Alto margen, Baja popularidad
+            } else if (!isHighPopularity && !isHighProfit) {
+                clasificacionIngenieria = 'Perro'; // Bajo margen, Baja popularidad
+            }
+
+
+            // 8. Análisis Comparativo
+            const diferenciaAbsoluta = PSI - precioVentaActual;
+            const porcentajeDiferencia = precioVentaActual > 0 ? (diferenciaAbsoluta / precioVentaActual) * 100 : 0;
+
+            // 9. Indicador Visual de Acción (Recomendación)
+            let accionRecomendada = '';
+            let indicatorClass = '';
+            const tolerance = 0.05; // 5% de tolerancia en la diferencia de precio
+
+            switch(clasificacionIngenieria) {
+                case 'Estrella':
+                    accionRecomendada = 'Promocionar. Excelente Rentabilidad.';
+                    indicatorClass = 'indicator-blue';
+                    break;
+                case 'Caballo de Batalla':
+                    // Popular pero poco rentable. Buscar reducir costo o subir precio sin perder volumen.
+                    accionRecomendada = 'Reducir Costo Directo o Aumentar Precio.';
+                    indicatorClass = 'indicator-yellow';
+                    break;
+                case 'Acertijo':
+                    // Rentable pero poco popular. Considerar promoción o reubicación en el menú.
+                    accionRecomendada = 'Promocionar y Mejorar Visibilidad.';
+                    indicatorClass = 'indicator-yellow';
+                    break;
+                case 'Perro':
+                    // No popular, no rentable.
+                    accionRecomendada = 'Eliminar o Sustituir por otro plato.';
+                    indicatorClass = 'indicator-red';
+                    break;
+                default:
+                    // Si el cálculo falla o está en N/A
+                    if (GR < margenDeseado) {
+                        accionRecomendada = 'Aumentar Precio (Margen No Cubierto)';
+                        indicatorClass = 'indicator-red';
+                    } else if (Math.abs(diferenciaAbsoluta) / PSI > tolerance) {
+                        accionRecomendada = (PSI > precioVentaActual) ? 'Aumentar Precio' : 'Mantener o Bajar';
+                        indicatorClass = (PSI > precioVentaActual) ? 'indicator-red' : 'indicator-green';
+                    } else {
+                        accionRecomendada = 'Mantener Precio';
+                        indicatorClass = 'indicator-green';
+                    }
+                    break;
+            }
+
+
+            return {
+                CTP,
+                CIP,
+                PSI,
+                PTS,
+                PFS,
+                MGA,
+                GR,
+                diferenciaAbsoluta,
+                porcentajeDiferencia,
+                popularidad, // Nuevo
+                popularityThreshold, // Nuevo
+                clasificacionIngenieria,
+                accionRecomendada,
+                indicatorClass
+            };
+        }
+
+        window.saveDish = async function() {
+            if (!window.appData.currentDishResult) {
+                showMessage('Debe calcular primero el precio sugerido.', 'warning');
+                return;
+            }
+            if (!window.dishesCollectionRef) {
+                showMessage('Base de datos no disponible. Intente recargar.', 'error');
+                return;
+            }
+
+            const dishToSave = { 
+                ...window.appData.currentDishResult, 
+                fechaActualizacion: new Date().toISOString()
+            };
+
+            // Eliminar propiedades globales que deben recalcularse al cargar
+            delete dishToSave.fixedCosts; 
+            delete dishToSave.totalUnitsSold;
+            delete dishToSave.totalMenuItems;
+            delete dishToSave.CTP;
+            delete dishToSave.CIP;
+
+            try {
+                if (window.appData.currentDishId) {
+                    // Edición
+                    const docRef = doc(window.db, window.dishesCollectionRef.path, window.appData.currentDishId);
+                    await updateDoc(docRef, dishToSave);
+                    showMessage('Plato actualizado exitosamente.', 'success');
+                } else {
+                    // Nuevo
+                    await addDoc(window.dishesCollectionRef, dishToSave);
+                    showMessage('Plato guardado exitosamente.', 'success');
+                }
+                resetCalculator();
+                // Volver a la pestaña de Menú Guardado
+                changeTab('saved-menu');
+            } catch (error) {
+                console.error("Error al guardar/actualizar el plato:", error);
+                showMessage('Error al guardar/actualizar el plato.', 'error');
+            }
+        }
+        
+        window.editDish = function(dishId) {
+            const dish = window.appData.dishes.find(d => d.id === dishId);
+            if (!dish) return;
+
+            // Cargar datos en la calculadora
+            document.getElementById('dish-name').value = dish.nombre;
+            document.getElementById('direct-cost-input').value = dish.costoDirecto;
+            document.getElementById('desired-margin-input').value = dish.margenDeseado;
+            document.getElementById('current-price-input').value = dish.precioVentaActual;
+            document.getElementById('dish-units-sold-input').value = dish.dishUnitsSold || 0; // NUEVO
+            
+            // Cargar opciones de IVA
+            document.querySelector(`input[name="iva-option"][value="${dish.aplicaIva}"]`).checked = true;
+            
+            // Cargar Tarifa de Servicio
+            document.getElementById('service-fee-check').checked = dish.aplicaServicio;
+
+            window.appData.currentDishId = dishId;
+            document.getElementById('save-dish-btn').innerText = 'Actualizar Plato';
+            document.getElementById('calculate-btn').click(); // Recalcular automáticamente
+
+            // Cambiar a la pestaña de la calculadora
+            changeTab('calculator');
+        }
+
+        window.deleteDish = async function(dishId) {
+            // FIX: Removida la llamada a `confirm()` ya que las ventanas de diálogo están bloqueadas en este entorno.
+            // La eliminación del plato es ahora inmediata al hacer clic.
+            
+            if (!window.dishesCollectionRef) {
+                showMessage('Base de datos no disponible.', 'error');
+                return;
+            }
+            
+            try {
+                const docRef = doc(window.db, window.dishesCollectionRef.path, dishId);
+                await deleteDoc(docRef);
+                showMessage('Plato eliminado exitosamente.', 'success');
+            } catch (error) {
+                console.error("Error al eliminar el plato:", error);
+                showMessage('Error al eliminar el plato.', 'error');
+            }
+        }
+        
+        function resetCalculator() {
+            document.getElementById('dish-form').reset();
+            document.getElementById('save-dish-btn').disabled = true;
+            document.getElementById('save-dish-btn').innerText = 'Guardar Plato';
+            window.appData.currentDishId = null;
+            window.appData.currentDishResult = null;
+
+            // Resetear resultados
+            const emptyCRC = formatCRC(0);
+            document.getElementById('result-ctp').innerText = emptyCRC;
+            document.getElementById('result-cip').innerText = emptyCRC;
+            document.getElementById('result-psi').innerText = emptyCRC;
+            document.getElementById('result-pts').innerText = emptyCRC;
+            document.getElementById('result-pfs').innerText = emptyCRC;
+            document.getElementById('result-mga').innerText = emptyCRC;
+            document.getElementById('result-gr').innerText = '0.00%';
+            document.getElementById('result-current-price').innerText = emptyCRC;
+            document.getElementById('result-diff-abs').innerText = emptyCRC;
+            document.getElementById('result-diff-pct').innerText = '0.00%';
+            document.getElementById('result-action-indicator').className = 'indicator-pill bg-gray-200 text-gray-700';
+            document.getElementById('result-action-indicator').innerText = 'N/A';
+            document.getElementById('result-menu-eng').innerText = 'N/A';
+            document.getElementById('popularity-calculated').innerText = 'Popularidad Calculada: N/A';
+            document.getElementById('threshold-calculated').innerText = 'Umbral Popularidad: N/A';
+        }
+
+        window.changeTab = function(tabName) {
+            window.appData.activeTab = tabName;
+            
+            // Ocultar todos los contenidos
+            document.querySelectorAll('.tab-content').forEach(el => {
+                el.classList.add('hidden');
+            });
+            
+            // Mostrar el contenido de la pestaña activa
+            document.getElementById(`${tabName}-content`).classList.remove('hidden');
+
+            // Actualizar botones de pestaña
+            document.querySelectorAll('.tab-button').forEach(btn => {
+                btn.classList.remove('active-tab');
+                if (btn.dataset.tab === tabName) {
+                    btn.classList.add('active-tab');
+                }
+            });
+            
+            // Si cambiamos al menú guardado, forzar renderizado (aunque ya lo hace el listener)
+            if (tabName === 'saved-menu') {
+                renderSavedMenu();
+            }
+            if (tabName === 'calculator') {
+                 resetCalculator();
+            }
+        }
+
+        window.renderSavedMenu = function() {
+            const container = document.getElementById('dishes-table-body');
+            if (!container) return;
+            
+            // Ordenar por nombre del plato
+            const sortedDishes = window.appData.dishes.sort((a, b) => a.nombre.localeCompare(b.nombre));
+
+            container.innerHTML = sortedDishes.map(dish => {
+                const indicatorClass = dish.indicatorClass || 'bg-gray-200 text-gray-700';
+                const actionText = dish.accionRecomendada || 'N/A';
+                const popularidad = dish.popularidad || 'N/A'; // Popularidad calculada
+
+                return `
+                    <tr class="border-b hover:bg-gray-50 transition duration-150">
+                        <td class="p-4 font-semibold text-gray-800">${dish.nombre}</td>
+                        <td class="p-4 text-right">${formatCRC(dish.CTP)}</td>
+                        <td class="p-4 text-right">${dish.margenDeseado.toFixed(0)}%</td>
+                        <td class="p-4 text-right">${popularidad}</td>
+                        <td class="p-4 text-right">${formatCRC(dish.PSI)}</td>
+                        <td class="p-4 text-right">${formatCRC(dish.precioVentaActual)}</td>
+                        <td class="p-4 text-center text-sm">
+                            <span class="font-bold text-purple-600">${dish.clasificacionIngenieria}</span>
+                        </td>
+                        <td class="p-4 text-center">
+                            <span class="indicator-pill text-xs ${indicatorClass}">
+                                ${actionText}
+                            </span>
+                        </td>
+                        <td class="p-4 text-sm">${new Date(dish.fechaActualizacion).toLocaleDateString('es-CR')}</td>
+                        <td class="p-4 space-x-2">
+                            <button onclick="editDish('${dish.id}')" class="text-indigo-600 hover:text-indigo-900 font-medium">
+                                Editar
+                            </button>
+                            <button onclick="deleteDish('${dish.id}')" class="text-red-600 hover:text-red-900 font-medium">
+                                Eliminar
+                            </button>
+                        </td>
+                    </tr>
+                `;
+            }).join('') || '<tr><td colspan="10" class="p-4 text-center text-gray-500">Aún no hay platos guardados. Use la calculadora para empezar.</td></tr>';
+
+            // Mostrar ID del usuario (MANDATORIO)
+            document.getElementById('user-id-display').innerText = `ID de Usuario: ${window.userId || 'Cargando...'}`;
+        }
+        
+        function showMessage(message, type) {
+            const msgBox = document.getElementById('message-box');
+            msgBox.innerText = message;
+            msgBox.classList.remove('hidden', 'bg-red-500', 'bg-green-500', 'bg-yellow-500');
+            msgBox.classList.add(type === 'success' ? 'bg-green-500' : type === 'error' ? 'bg-red-500' : 'bg-yellow-500');
+            setTimeout(() => {
+                msgBox.classList.add('hidden');
+            }, 3000);
+        }
+        
+        // Inicializar la aplicación al cargar la ventana
+        window.onload = initFirebase;
+    </script>
+</head>
+<body class="min-h-screen p-4 md:p-8">
+
+    <!-- Header / Título -->
+    <header class="text-center mb-8">
+        <h1 class="text-4xl font-extrabold text-gray-800">Costo y Precio CR</h1>
+        <p class="text-xl text-cyan-600 font-light">Rentabiliza Menú CR Pro</p>
+    </header>
+
+    <!-- Caja de Mensajes Flotante -->
+    <div id="message-box" class="hidden fixed top-4 right-4 z-50 p-3 rounded-lg text-white font-semibold shadow-lg transition-all duration-300">
+        Mensaje
+    </div>
+
+    <!-- Contenido Principal -->
+    <main id="app" class="max-w-7xl mx-auto bg-white rounded-xl card overflow-hidden">
+        
+        <!-- Pestañas de Navegación -->
+        <nav class="flex border-b border-gray-200">
+            <button class="tab-button p-4 text-lg text-gray-600 hover:text-cyan-600 active-tab" data-tab="calculator" onclick="changeTab('calculator')">
+                Calculadora de Precios
+            </button>
+            <button class="tab-button p-4 text-lg text-gray-600 hover:text-cyan-600" data-tab="saved-menu" onclick="changeTab('saved-menu')">
+                Menú Guardado
+            </button>
+            <button class="tab-button p-4 text-lg text-gray-600 hover:text-cyan-600" data-tab="config" onclick="changeTab('config')">
+                Costos y Configuración
+            </button>
+        </nav>
+
+        <!-- Contenido de las Pestañas -->
+        <div class="p-6 md:p-10">
+        
+            <!-- 1. PESTAÑA: Calculadora de Precios de Venta -->
+            <section id="calculator-content" class="tab-content">
+                <h2 class="text-2xl font-bold mb-6 text-gray-700">Calculadora de Precio Sugerido (CRC)</h2>
+                
+                <div class="grid grid-cols-1 lg:grid-cols-3 gap-8">
+                    
+                    <!-- Columna 1: Entradas y Costos -->
+                    <div class="lg:col-span-1 p-6 bg-gray-50 rounded-lg border">
+                        <h3 class="text-xl font-semibold mb-4 text-gray-800 border-b pb-2">Datos del Plato</h3>
+                        <form id="dish-form">
+                            <!-- Nombre del Plato -->
+                            <div class="mb-4">
+                                <label for="dish-name" class="block text-sm font-medium text-gray-700">Nombre del Plato/Bebida *</label>
+                                <input type="text" id="dish-name" placeholder="Ej: Casado con Pescado" class="mt-1 block w-full rounded-md border-gray-300 shadow-sm p-2 border focus:ring-cyan-500 focus:border-cyan-500">
+                            </div>
+
+                            <!-- Costo Directo -->
+                            <div class="mb-4">
+                                <label for="direct-cost-input" class="block text-sm font-medium text-gray-700">Costo Directo por Porción (CRC) *</label>
+                                <input type="number" id="direct-cost-input" value="1500" min="0" step="0.01" class="mt-1 block w-full rounded-md border-gray-300 shadow-sm p-2 border focus:ring-cyan-500 focus:border-cyan-500">
+                                <p class="text-xs text-gray-500 mt-1">Suma del costo de los ingredientes y mano de obra directa.</p>
+                            </div>
+                            
+                            <!-- Margen de Ganancia Deseado -->
+                            <div class="mb-4">
+                                <label for="desired-margin-input" class="block text-sm font-medium text-gray-700">Margen de Ganancia Deseado (%) *</label>
+                                <input type="number" id="desired-margin-input" value="65" min="0" max="100" step="1" class="mt-1 block w-full rounded-md border-gray-300 shadow-sm p-2 border focus:ring-cyan-500 focus:border-cyan-500">
+                                <p class="text-xs text-gray-500 mt-1">Porcentaje del Precio Sugerido (Método Costo/Precio).</p>
+                            </div>
+
+                            <!-- Unidades Vendidas (Plato Específico) -->
+                            <div class="mb-6">
+                                <label for="dish-units-sold-input" class="block text-sm font-medium text-gray-700">Unidades Vendidas al Mes (de este Plato)</label>
+                                <input type="number" id="dish-units-sold-input" value="150" min="0" step="1" class="mt-1 block w-full rounded-md border-gray-300 shadow-sm p-2 border focus:ring-cyan-500 focus:border-cyan-500">
+                                <p class="text-xs text-gray-500 mt-1">Dato crucial para la Clasificación de Ingeniería de Menú.</p>
+                            </div>
+
+                            <!-- Precio de Venta Actual del Menú -->
+                            <div class="mb-6">
+                                <label for="current-price-input" class="block text-sm font-medium text-gray-700">Precio de Venta Actual (Base, antes de IVA/Servicio)</label>
+                                <input type="number" id="current-price-input" value="3500" min="0" step="0.01" class="mt-1 block w-full rounded-md border-gray-300 shadow-sm p-2 border focus:ring-cyan-500 focus:border-cyan-500">
+                                <p class="text-xs text-gray-500 mt-1">Precio al que vende este producto actualmente.</p>
+                            </div>
+
+                            <h3 class="text-xl font-semibold mb-4 text-gray-800 border-b pb-2">Opciones de Impuestos y Servicio</h3>
+                            <!-- Aplicar IVA -->
+                            <div class="mb-4">
+                                <label class="block text-sm font-medium text-gray-700 mb-2">Aplicar Impuesto al Valor Agregado (IVA)</label>
+                                <div class="flex flex-wrap gap-4">
+                                    <label class="inline-flex items-center">
+                                        <input type="radio" name="iva-option" value="0" class="form-radio text-cyan-600" checked>
+                                        <span class="ml-2">0% (Exento - NUEVO)</span>
+                                    </label>
+                                    <label class="inline-flex items-center">
+                                        <input type="radio" name="iva-option" value="1" class="form-radio text-cyan-600">
+                                        <span class="ml-2">1% (Reducido)</span>
+                                    </label>
+                                    <label class="inline-flex items-center">
+                                        <input type="radio" name="iva-option" value="13" class="form-radio text-cyan-600">
+                                        <span class="ml-2">13% (Estándar)</span>
+                                    </label>
+                                </div>
+                            </div>
+                            
+                            <!-- Aplicar Tarifa de Servicio -->
+                            <div class="mb-6">
+                                <label class="inline-flex items-center">
+                                    <input type="checkbox" id="service-fee-check" class="form-checkbox text-cyan-600 rounded">
+                                    <span class="ml-2 text-sm font-medium text-gray-700">Aplicar Tarifa de Servicio (10%)</span>
+                                </label>
+                            </div>
+                            
+                            <div class="flex space-x-4">
+                                <button type="button" id="calculate-btn" onclick="calculatePrice()" class="flex-1 w-full py-3 px-4 bg-cyan-600 hover:bg-cyan-700 text-white font-bold rounded-lg shadow-md transition duration-200">
+                                    Calcular Precio Sugerido
+                                </button>
+                                <button type="button" onclick="resetCalculator()" class="py-3 px-4 bg-gray-300 hover:bg-gray-400 text-gray-800 font-bold rounded-lg shadow-md transition duration-200">
+                                    Reset
+                                </button>
+                            </div>
+                            
+                            <button type="button" id="save-dish-btn" onclick="saveDish()" disabled class="mt-4 w-full py-3 px-4 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-lg shadow-md transition duration-200 disabled:opacity-50">
+                                Guardar Plato
+                            </button>
+
+                        </form>
+                    </div>
+
+                    <!-- Columna 2 & 3: Resultados y Análisis -->
+                    <div class="lg:col-span-2 space-y-8">
+                        
+                        <!-- Sección de Indicador de Acción -->
+                        <div class="p-6 bg-white rounded-lg border-2 border-cyan-300 shadow-lg">
+                            <h3 class="text-xl font-bold mb-2 text-gray-800 flex items-center">
+                                <svg class="w-6 h-6 mr-2 text-cyan-600" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 10V3L4 14h7v7l9-11h-7z"></path></svg>
+                                Acción Recomendada
+                            </h3>
+                            <div class="flex items-center space-x-4">
+                                <span id="result-action-indicator" class="indicator-pill bg-gray-200 text-gray-700">
+                                    N/A
+                                </span>
+                                <p id="action-message" class="text-gray-600 text-sm">Basado en costos, ganancia deseada y precio actual.</p>
+                            </div>
+                        </div>
+
+                        <!-- Clasificación Ingeniería de Menú -->
+                        <div class="p-6 bg-white rounded-lg border card border-l-4 border-purple-500">
+                            <h3 class="text-xl font-bold mb-4 text-gray-700 flex items-center">
+                                <svg class="w-5 h-5 mr-2 text-purple-600" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 0 002 2h2a2 2 0 002-2m0 0V5a2 2 0 012-2h2a2 2 0 012 2v14a2 2 0 01-2 2h-2a2 2 0 01-2-2z"></path></svg>
+                                Clasificación (Ingeniería de Menú)
+                            </h3>
+                            <p id="result-menu-eng" class="text-3xl font-extrabold text-purple-600">N/A</p>
+                            <div class="text-sm text-gray-500 mt-2 space-y-1">
+                                <p id="popularity-calculated">Popularidad Calculada: N/A</p>
+                                <p id="threshold-calculated">Umbral Popularidad: N/A</p>
+                                <p class="text-xs mt-2">La clasificación (Estrella, Caballo de Batalla, Acertijo, Perro) es automática en base a las ventas de este plato contra el promedio del menú y si cumple el Margen Deseado.</p>
+                            </div>
+                        </div>
+
+                        <!-- Resultados de Costo y Precio -->
+                        <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
+                            
+                            <div class="p-6 bg-white rounded-lg border card">
+                                <h4 class="text-lg font-bold mb-3 text-gray-700">Resumen de Costos</h4>
+                                <div class="space-y-2">
+                                    <p class="flex justify-between text-sm text-gray-600">
+                                        Costo Indirecto por Porción (CIP):
+                                        <span id="result-cip" class="font-bold text-gray-800">${formatCRC(0)}</span>
+                                    </p>
+                                    <p class="flex justify-between text-base font-semibold border-t pt-2">
+                                        Costo Total por Porción (CTP):
+                                        <span id="result-ctp" class="font-extrabold text-gray-800">${formatCRC(0)}</span>
+                                    </p>
+                                </div>
+                            </div>
+                            
+                            <div class="p-6 bg-white rounded-lg border card">
+                                <h4 class="text-lg font-bold mb-3 text-gray-700">Resumen de Rentabilidad</h4>
+                                <div class="space-y-2">
+                                    <p class="flex justify-between text-sm text-gray-600">
+                                        Margen de Ganancia Absoluto (MGA):
+                                        <span id="result-mga" class="font-bold text-gray-800">${formatCRC(0)}</span>
+                                    </p>
+                                    <p class="flex justify-between text-base font-semibold border-t pt-2">
+                                        Porcentaje de Ganancia Real (%GR):
+                                        <span id="result-gr" class="font-extrabold text-green-600">0.00%</span>
+                                    </p>
+                                </div>
+                            </div>
+
+                            <div class="md:col-span-2 p-6 bg-white rounded-lg border-l-4 border-indigo-500 card">
+                                <h4 class="text-lg font-bold mb-3 text-gray-700">Precios Sugeridos</h4>
+                                <div class="space-y-2">
+                                    <p class="flex justify-between">
+                                        Precio Sugerido Ideal (Base):
+                                        <span id="result-psi" class="font-extrabold text-2xl text-cyan-600">${formatCRC(0)}</span>
+                                    </p>
+                                    <p class="flex justify-between text-sm text-gray-600">
+                                        Precio con Tarifa de Servicio (10%):
+                                        <span id="result-pts" class="font-semibold text-gray-800">${formatCRC(0)}</span>
+                                    </p>
+                                    <p class="flex justify-between text-base font-semibold border-t pt-2">
+                                        Precio Final Sugerido (Con IVA + Servicio):
+                                        <span id="result-pfs" class="font-extrabold text-green-600 text-xl">${formatCRC(0)}</span>
+                                    </p>
+                                </div>
+                            </div>
+                        </div>
+
+                        <!-- Análisis Comparativo -->
+                        <div class="p-6 bg-white rounded-lg border card">
+                            <h3 class="text-xl font-bold mb-4 text-gray-700 flex items-center">
+                                <svg class="w-5 h-5 mr-2 text-indigo-500" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 0 002 2h2a2 2 0 002-2m0 0V5a2 2 0 012-2h2a2 2 0 012 2v14a2 2 0 01-2 2h-2a2 2 0 01-2-2z"></path></svg>
+                                Análisis Comparativo con Precio Actual
+                            </h3>
+                            <div class="grid grid-cols-3 gap-4 text-center border-t pt-4">
+                                <div>
+                                    <p class="text-sm text-gray-500">Precio de Venta Actual</p>
+                                    <p id="result-current-price" class="font-extrabold text-gray-800 text-lg">${formatCRC(0)}</p>
+                                </div>
+                                <div>
+                                    <p class="text-sm text-gray-500">Diferencia Absoluta (Ideal - Actual)</p>
+                                    <p id="result-diff-abs" class="font-extrabold text-indigo-600 text-lg">${formatCRC(0)}</p>
+                                </div>
+                                <div>
+                                    <p class="text-sm text-gray-500">% de Diferencia</p>
+                                    <p id="result-diff-pct" class="font-extrabold text-indigo-600 text-lg">0.00%</p>
+                                </div>
+                            </div>
+                        </div>
+                        
+                    </div>
+                </div>
+            </section>
+
+            <!-- 2. PESTAÑA: Menú Guardado / Historial de Platos -->
+            <section id="saved-menu-content" class="tab-content hidden">
+                <h2 class="text-2xl font-bold mb-6 text-gray-700">Menú Guardado / Historial de Platos</h2>
+                <div class="overflow-x-auto bg-white rounded-lg shadow-lg border">
+                    <table class="min-w-full divide-y divide-gray-200">
+                        <thead class="bg-gray-50">
+                            <tr>
+                                <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider w-1/12">Plato/Bebida</th>
+                                <th class="px-4 py-3 text-right text-xs font-medium text-gray-500 uppercase tracking-wider w-1/12">Costo Total</th>
+                                <th class="px-4 py-3 text-right text-xs font-medium text-gray-500 uppercase tracking-wider w-1/12">Margen Deseado (%)</th>
+                                <th class="px-4 py-3 text-right text-xs font-medium text-gray-500 uppercase tracking-wider w-1/12">Popularidad</th>
+                                <th class="px-4 py-3 text-right text-xs font-medium text-gray-500 uppercase tracking-wider w-1/12">Precio Ideal (Base)</th>
+                                <th class="px-4 py-3 text-right text-xs font-medium text-gray-500 uppercase tracking-wider w-1/12">Precio Actual (Base)</th>
+                                <th class="px-4 py-3 text-center text-xs font-medium text-gray-500 uppercase tracking-wider w-1/12">Ing. Menú</th>
+                                <th class="px-4 py-3 text-center text-xs font-medium text-gray-500 uppercase tracking-wider w-2/12">Acción Recomendada</th>
+                                <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider w-1/12">Última Actualización</th>
+                                <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider w-1/12">Acciones</th>
+                            </tr>
+                        </thead>
+                        <tbody id="dishes-table-body" class="bg-white divide-y divide-gray-200">
+                            <tr><td colspan="10" class="p-4 text-center text-gray-500">Aún no hay platos guardados. Use la calculadora para empezar.</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+                <div class="mt-4 text-sm text-gray-500" id="user-id-display"></div>
+            </section>
+            
+            <!-- 3. PESTAÑA: Costos y Configuración (ACTUALIZADA) -->
+            <section id="config-content" class="tab-content hidden">
+                <h2 class="text-2xl font-bold mb-6 text-gray-700">Gestión de Costos Fijos Detallados (CRC)</h2>
+                
+                <div class="grid grid-cols-1 lg:grid-cols-3 gap-8">
+                    <div class="lg:col-span-2 space-y-6">
+                        
+                        <!-- Grupo: Gastos Operativos Fijos Mensuales -->
+                        <div class="cost-group">
+                            <h3 class="text-xl font-bold mb-4 text-indigo-700">Gastos Operativos Fijos Mensuales</h3>
+                            <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+                                <label class="block">
+                                    <span class="text-sm font-medium text-gray-700">Alquiler</span>
+                                    <input type="number" id="cost-alquiler" min="0" value="0" step="0.01" class="mt-1 block w-full rounded-md border-gray-300 shadow-sm p-2 border">
+                                </label>
+                                <label class="block">
+                                    <span class="text-sm font-medium text-gray-700">Agua</span>
+                                    <input type="number" id="cost-agua" min="0" value="0" step="0.01" class="mt-1 block w-full rounded-md border-gray-300 shadow-sm p-2 border">
+                                </label>
+                                <label class="block">
+                                    <span class="text-sm font-medium text-gray-700">Luz</span>
+                                    <input type="number" id="cost-luz" min="0" value="0" step="0.01" class="mt-1 block w-full rounded-md border-gray-300 shadow-sm p-2 border">
+                                </label>
+                                <label class="block">
+                                    <span class="text-sm font-medium text-gray-700">Internet</span>
+                                    <input type="number" id="cost-internet" min="0" value="0" step="0.01" class="mt-1 block w-full rounded-md border-gray-300 shadow-sm p-2 border">
+                                </label>
+                                <label class="block">
+                                    <span class="text-sm font-medium text-gray-700">Teléfono</span>
+                                    <input type="number" id="cost-telefono" min="0" value="0" step="0.01" class="mt-1 block w-full rounded-md border-gray-300 shadow-sm p-2 border">
+                                </label>
+                                <label class="block">
+                                    <span class="text-sm font-medium text-gray-700">Gas LP</span>
+                                    <input type="number" id="cost-gasLp" min="0" value="0" step="0.01" class="mt-1 block w-full rounded-md border-gray-300 shadow-sm p-2 border">
+                                </label>
+                                <label class="block">
+                                    <span class="text-sm font-medium text-gray-700">Fumigación</span>
+                                    <input type="number" id="cost-fumigacion" min="0" value="0" step="0.01" class="mt-1 block w-full rounded-md border-gray-300 shadow-sm p-2 border">
+                                </label>
+                                <label class="block">
+                                    <span class="text-sm font-medium text-gray-700">Mantenimiento (General)</span>
+                                    <input type="number" id="cost-mantenimiento" min="0" value="0" step="0.01" class="mt-1 block w-full rounded-md border-gray-300 shadow-sm p-2 border">
+                                </label>
+                                <label class="block">
+                                    <span class="text-sm font-medium text-gray-700">Utensilios (Amort. mensual)</span>
+                                    <input type="number" id="cost-utensilios" min="0" value="0" step="0.01" class="mt-1 block w-full rounded-md border-gray-300 shadow-sm p-2 border">
+                                </label>
+                                <label class="block">
+                                    <span class="text-sm font-medium text-gray-700">Loyverse Punto de Venta</span>
+                                    <input type="number" id="cost-loyverse" min="0" value="0" step="0.01" class="mt-1 block w-full rounded-md border-gray-300 shadow-sm p-2 border">
+                                </label>
+                                <label class="block">
+                                    <span class="text-sm font-medium text-gray-700">Pautas Publicitarias</span>
+                                    <input type="number" id="cost-pautasPublicitarias" min="0" value="0" step="0.01" class="mt-1 block w-full rounded-md border-gray-300 shadow-sm p-2 border">
+                                </label>
+                                <label class="block">
+                                    <span class="text-sm font-medium text-gray-700">Capacitaciones</span>
+                                    <input type="number" id="cost-capacitaciones" min="0" value="0" step="0.01" class="mt-1 block w-full rounded-md border-gray-300 shadow-sm p-2 border">
+                                </label>
+                                <label class="block">
+                                    <span class="text-sm font-medium text-gray-700">Transporte y Viáticos</span>
+                                    <input type="number" id="cost-transporteViaticos" min="0" value="0" step="0.01" class="mt-1 block w-full rounded-md border-gray-300 shadow-sm p-2 border">
+                                </label>
+                                <label class="block">
+                                    <span class="text-sm font-medium text-gray-700">Mensajería</span>
+                                    <input type="number" id="cost-mensajeria" min="0" value="0" step="0.01" class="mt-1 block w-full rounded-md border-gray-300 shadow-sm p-2 border">
+                                </label>
+                            </div>
+                        </div>
+
+                        <!-- Grupo: Gastos Financieros Mensuales -->
+                        <div class="cost-group">
+                            <h3 class="text-xl font-bold mb-4 text-indigo-700">Gastos Financieros Mensuales</h3>
+                            <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+                                <label class="block">
+                                    <span class="text-sm font-medium text-gray-700">Préstamo BCR</span>
+                                    <input type="number" id="cost-prestamoBcr" min="0" value="0" step="0.01" class="mt-1 block w-full rounded-md border-gray-300 shadow-sm p-2 border">
+                                </label>
+                                <label class="block">
+                                    <span class="text-sm font-medium text-gray-700">Préstamo BAC / Adelante</span>
+                                    <input type="number" id="cost-prestamoBac" min="0" value="0" step="0.01" class="mt-1 block w-full rounded-md border-gray-300 shadow-sm p-2 border">
+                                </label>
+                                <label class="block">
+                                    <span class="text-sm font-medium text-gray-700">BAC (General)</span>
+                                    <input type="number" id="cost-bacGeneral" min="0" value="0" step="0.01" class="mt-1 block w-full rounded-md border-gray-300 shadow-sm p-2 border">
+                                </label>
+                                <label class="block">
+                                    <span class="text-sm font-medium text-gray-700">Póliza BAC</span>
+                                    <input type="number" id="cost-polizaBac" min="0" value="0" step="0.01" class="mt-1 block w-full rounded-md border-gray-300 shadow-sm p-2 border">
+                                </label>
+                                <label class="block">
+                                    <span class="text-sm font-medium text-gray-700">Comisión Datáfono (Fijo Estimado)</span>
+                                    <input type="number" id="cost-comisionDatafono" min="0" value="0" step="0.01" class="mt-1 block w-full rounded-md border-gray-300 shadow-sm p-2 border">
+                                </label>
+                                <label class="block">
+                                    <span class="text-sm font-medium text-gray-700">Comisiones Bancarias</span>
+                                    <input type="number" id="cost-comisionesBancarias" min="0" value="0" step="0.01" class="mt-1 block w-full rounded-md border-gray-300 shadow-sm p-2 border">
+                                </label>
+                            </div>
+                        </div>
+
+                        <!-- Grupo: Impuestos y Permisos -->
+                        <div class="cost-group">
+                            <h3 class="text-xl font-bold mb-4 text-indigo-700">Impuestos y Permisos Anuales/Mensuales</h3>
+                            <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+                                <label class="block">
+                                    <span class="text-sm font-medium text-gray-700">Insumos (Limpieza, Oficina)</span>
+                                    <input type="number" id="cost-insumosIndirectos" min="0" value="0" step="0.01" class="mt-1 block w-full rounded-md border-gray-300 shadow-sm p-2 border">
+                                </label>
+                                <label class="block">
+                                    <span class="text-sm font-medium text-gray-700">Impuestos Hacienda (Mensual)</span>
+                                    <input type="number" id="cost-impuestosHacienda" min="0" value="0" step="0.01" class="mt-1 block w-full rounded-md border-gray-300 shadow-sm p-2 border">
+                                </label>
+                                <label class="block">
+                                    <span class="text-sm font-medium text-gray-700">Impuestos Municipales (Mensual)</span>
+                                    <input type="number" id="cost-impuestosMunicipales" min="0" value="0" step="0.01" class="mt-1 block w-full rounded-md border-gray-300 shadow-sm p-2 border">
+                                </label>
+                                <label class="block">
+                                    <span class="text-sm font-medium text-gray-700">Permiso de Salud (Mensual)</span>
+                                    <input type="number" id="cost-permisoSalud" min="0" value="0" step="0.01" class="mt-1 block w-full rounded-md border-gray-300 shadow-sm p-2 border">
+                                </label>
+                                <label class="block">
+                                    <span class="text-sm font-medium text-gray-700">Certificación de Gas (Mensual)</span>
+                                    <input type="number" id="cost-certificacionGas" min="0" value="0" step="0.01" class="mt-1 block w-full rounded-md border-gray-300 shadow-sm p-2 border">
+                                </label>
+                            </div>
+                        </div>
+
+                        <!-- Grupo: Gastos de Personal Mensuales (Salarios y Cargas Sociales) -->
+                        <div class="cost-group">
+                            <h3 class="text-xl font-bold mb-4 text-indigo-700">Gastos de Personal Mensuales</h3>
+                            <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+                                <label class="block md:col-span-2">
+                                    <span class="text-sm font-medium text-gray-700">Salarios (Salario Base de Colaboradores)</span>
+                                    <input type="number" id="cost-salariosBase" min="0" value="0" step="0.01" class="mt-1 block w-full rounded-md border-gray-300 shadow-sm p-2 border">
+                                </label>
+                                <label class="block">
+                                    <span class="text-sm font-medium text-gray-700">Colaboradores (Detalle de extras, bonos fijos)</span>
+                                    <input type="number" id="cost-colaboradoresExtras" min="0" value="0" step="0.01" class="mt-1 block w-full rounded-md border-gray-300 shadow-sm p-2 border">
+                                </label>
+                                <label class="block">
+                                    <span class="text-sm font-medium text-gray-700">Extras (Estimado mensual para imprevistos)</span>
+                                    <input type="number" id="cost-extrasImprevistos" min="0" value="0" step="0.01" class="mt-1 block w-full rounded-md border-gray-300 shadow-sm p-2 border">
+                                </label>
+                            </div>
+                            <!-- Cálculos Automáticos de Cargas Sociales -->
+                            <div class="mt-6 border-t pt-4">
+                                <h4 class="text-lg font-semibold mb-2 text-gray-700">Cálculos Automáticos (basado en Salarios Base):</h4>
+                                <div class="grid grid-cols-3 gap-4">
+                                    <div class="bg-blue-50 p-3 rounded-lg">
+                                        <p class="text-xs text-gray-600">Aguinaldo (4.33%)</p>
+                                        <p id="cost-aguinaldoCalculated" class="font-bold text-gray-800">${formatCRC(0)}</p>
+                                    </div>
+                                    <div class="bg-blue-50 p-3 rounded-lg">
+                                        <p class="text-xs text-gray-600">CCSS (26.67%)</p>
+                                        <p id="cost-ccssCalculated" class="font-bold text-gray-800">${formatCRC(0)}</p>
+                                    </div>
+                                    <div class="bg-blue-50 p-3 rounded-lg">
+                                        <p class="text-xs text-gray-600">INS (2.06%)</p>
+                                        <p id="cost-insCalculated" class="font-bold text-gray-800">${formatCRC(0)}</p>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+
+                    </div>
+                    
+                    <!-- Columna 3: Resumen y Ventas Estimadas -->
+                    <div class="lg:col-span-1 space-y-6">
+                        <div class="p-6 bg-cyan-50 rounded-lg border-2 border-cyan-400">
+                            <h3 class="text-xl font-bold mb-2 text-cyan-800">Total de Gastos Fijos Mensuales</h3>
+                            <p class="text-4xl font-extrabold text-cyan-700" id="total-fixed-costs-display">${formatCRC(0)}</p>
+                            <p class="text-sm text-cyan-600 mt-2">Esta es la cifra total que se distribuirá entre las unidades vendidas.</p>
+                        </div>
+                        
+                        <div class="p-6 bg-white rounded-lg border card">
+                            <h3 class="text-xl font-bold mb-4 text-gray-700">Configuración de Menú para Cálculo</h3>
+                            <!-- Cantidad total de ítems en el menú -->
+                            <div class="mb-4">
+                                <label for="total-menu-items-input" class="block text-sm font-medium text-gray-700">Cantidad Total de Platos en el Menú</label>
+                                <input type="number" id="total-menu-items-input" value="10" min="1" step="1" class="mt-1 block w-full rounded-md border-gray-300 shadow-sm p-2 border focus:ring-cyan-500 focus:border-cyan-500">
+                                <p class="text-xs text-gray-500 mt-1">Total de ítems que compiten por las ventas.</p>
+                            </div>
+                            
+                            <!-- Ventas Estimadas Mensuales (Unidades) -->
+                            <div class="mb-6">
+                                <label for="total-units-sold-input" class="block text-sm font-medium text-gray-700">Total de Unidades/Porciones Vendidas al Mes (General)</label>
+                                <input type="number" id="total-units-sold-input" value="1000" min="1" step="1" class="mt-1 block w-full rounded-md border-gray-300 shadow-sm p-2 border focus:ring-cyan-500 focus:border-cyan-500">
+                                <p class="text-xs text-gray-500 mt-1">Se usa para calcular el Costo Indirecto por Porción (CIP) y el Umbral de Popularidad.</p>
+                            </div>
+                            
+                            <button type="button" onclick="saveConfig()" class="w-full py-3 px-4 bg-green-600 hover:bg-green-700 text-white font-bold rounded-lg shadow-md transition duration-200">
+                                Guardar Costos y Configuración
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            </section>
+        </div>
+    </main>
+</body>
+</html>
+
